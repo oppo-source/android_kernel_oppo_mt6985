@@ -59,7 +59,9 @@
 #include "mtk_disp_chist.h"
 #include "mtk_lease.h"
 #include "mtk_disp_oddmr/mtk_disp_oddmr.h"
+#include "mtk_drm_trace.h"
 #include "platform/mtk_drm_platform.h"
+#include "mtk_drm_trace.h"
 
 #include "mtk_drm_mmp.h"
 /* *******Panel Master******** */
@@ -77,6 +79,23 @@
 #include <linux/syscalls.h>
 #define CLKBUF_COMMON_H
 #include <mtk_clkbuf_ctl.h>
+
+#ifdef OPLUS_TRACKPOINT_REPORT
+#include "oplus_display_trackpoint_report.h"
+#endif
+
+#ifdef OPLUS_FEATURE_DISPLAY
+#include "oplus_display_private_api.h"
+#include "oplus/oplus_display_panel.h"
+#include "oplus_adfr.h"
+#include <mt-plat/mtk_boot_common.h>
+extern unsigned long silence_mode;
+extern unsigned int get_project(void);
+#endif /* OPLUS_FEATURE_DISPLAY  */
+
+#ifdef OPLUS_FEATURE_DISPLAY_ONSCREENFINGERPRINT
+#include "oplus_display_onscreenfingerprint.h"
+#endif /* OPLUS_FEATURE_DISPLAY_ONSCREENFINGERPRINT */
 
 #if IS_ENABLED(CONFIG_MTK_DEVINFO)
 #include <linux/nvmem-consumer.h>
@@ -1070,8 +1089,16 @@ static bool mtk_drm_is_enable_from_lk(struct drm_crtc *crtc)
 		alias = mtk_ddp_comp_get_alias(comp->id);
 
 		if (mtk_disp_num_from_atag() & BIT(alias) ||
-				(mtk_disp_num_from_atag() == 0 && drm_crtc_index(crtc) == 0))
-			return true;
+				(mtk_disp_num_from_atag() == 0 && drm_crtc_index(crtc) == 0)) {
+			/* #ifdef OPLUS_FEATURE_DISPLAY */
+			if ((drm_crtc_index(crtc) == 3) && (get_boot_mode() == FACTORY_BOOT)) {
+				pr_err("%s get_boot_mode() is %d\n", __func__, get_boot_mode());
+				return false;
+			} else {
+				return true;
+			}
+			/* #endif */ /* OPLUS_FEATURE_DISPLAY */
+		}
 	}
 	return false;
 }
@@ -1522,9 +1549,9 @@ static void mtk_set_first_config(struct drm_device *dev,
 			DDPMSG("%s, set first config true\n", __func__);
 		}
 	}
-
 	if (is_bdg_supported())
 		bdg_spi_first_init();
+
 }
 
 static void mtk_atomic_complete(struct mtk_drm_private *private,
@@ -1560,6 +1587,18 @@ static void mtk_atomic_complete(struct mtk_drm_private *private,
 	mtk_set_first_config(drm, state);
 
 	mtk_drm_enable_trig(drm, state);
+
+#ifdef OPLUS_FEATURE_DISPLAY_ADFR
+	if (oplus_adfr_is_support()) {
+		unsigned int crtc_mask = mtk_atomic_crtc_mask(drm, state);
+		if ((crtc_mask & BIT(0)) != 0) {
+			struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(private->crtc[0]);
+			if (mtk_crtc && !mtk_crtc->ddp_mode) {
+				oplus_adfr_dsi_display_auto_mode_update(drm);
+			}
+		}
+	}
+#endif
 
 	mtk_atomic_disp_rsz_roi(drm, state);
 
@@ -1630,7 +1669,7 @@ static int mtk_atomic_check(struct drm_device *dev,
 }
 
 static void mtk_atomic_check_res_scaling(struct mtk_drm_crtc *mtk_crtc,
-	struct drm_display_mode *mode)
+	struct drm_display_mode *mode, int mode_idx)
 {
 	struct drm_display_mode *pmode = NULL;
 	int i;
@@ -1642,7 +1681,13 @@ static void mtk_atomic_check_res_scaling(struct mtk_drm_crtc *mtk_crtc,
 			(mode->vdisplay != mtk_crtc->scaling_ctx.lcm_height)) {
 		mtk_crtc->scaling_ctx.scaling_en = true;
 		/* adjusted_mode -> scaling_mode */
-		if (mtk_crtc->avail_modes_num > 0) {
+		if (mtk_crtc->scaling_ctx.cust_mode_mapping) {
+			mtk_crtc->scaling_ctx.scaling_mode =
+				mtk_drm_crtc_avail_disp_mode(&mtk_crtc->base,
+					mtk_crtc->scaling_ctx.mode_mapping[mode_idx]);
+			DDPMSG("%s mode_idx: %d->%d\n", __func__, mode_idx,
+				mtk_crtc->scaling_ctx.mode_mapping[mode_idx]);
+		} else if (mtk_crtc->avail_modes_num > 0) {
 			for (i = 0; i < mtk_crtc->avail_modes_num; i++) {
 				pmode = &mtk_crtc->avail_modes[i];
 				if ((pmode->hdisplay == mtk_crtc->scaling_ctx.lcm_width)
@@ -1680,19 +1725,23 @@ static void mtk_atomic_check_res_switch(struct mtk_drm_private *private,
 	struct mtk_ddp_config cfg = {0};
 	struct mtk_ddp_config scaling_cfg = {0};
 	struct mtk_ddp_comp *comp;
+	int mode_idx;
+	struct mtk_crtc_state *new_mtk_state = NULL;
 
 	for_each_old_crtc_in_state(old_state, crtc, old_crtc_state, j) {
 
 		mtk_crtc = to_mtk_crtc(crtc);
 		mode = &crtc->state->adjusted_mode;
 		old_mode = &old_crtc_state->adjusted_mode;
+		new_mtk_state = to_mtk_crtc_state(crtc->state);
+		mode_idx = new_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX];
 
 		if ((drm_crtc_index(crtc) == 0)
 			&& (mtk_crtc->res_switch != RES_SWITCH_NO_USE)
 			&& mtk_crtc->mode_chg){
 
 			if (mtk_crtc->res_switch == RES_SWITCH_ON_AP)
-				mtk_atomic_check_res_scaling(mtk_crtc, mode);
+				mtk_atomic_check_res_scaling(mtk_crtc, mode, mode_idx);
 
 			if ((mode->hdisplay == old_mode->hdisplay) &&
 				(mode->vdisplay == old_mode->vdisplay))
@@ -1727,7 +1776,7 @@ static void mtk_atomic_check_res_switch(struct mtk_drm_private *private,
 					__get_scaling_golden_setting_context(mtk_crtc);
 			}
 
-			if (mtk_crtc->is_dual_pipe &&
+			if (mtk_crtc_ability_chk(mtk_crtc, ABILITY_PQ) && mtk_crtc->is_dual_pipe &&
 				mtk_drm_helper_get_opt(private->helper_opt,
 					MTK_DRM_OPT_TILE_OVERHEAD)) {
 				cfg.tile_overhead.is_support = true;
@@ -1868,8 +1917,10 @@ static int mtk_atomic_commit(struct drm_device *drm,
 		atomic_set(&(mtk_crtc->wait_mml_last_job_is_flushed), 0);
 
 		DRM_MMP_MARK(mutex_lock, (unsigned long)&mtk_crtc->lock, i);
+
 		DDP_MUTEX_LOCK_NESTED(&mtk_crtc->lock, i, __func__, __LINE__);
 		CRTC_MMP_EVENT_START((int)drm_crtc_index(crtc), atomic_commit, 0, 0);
+		drm_trace_tag_mark_bycrtc("atomic_commit", drm_crtc_index(crtc));
 	}
 	mutex_nested_time_start = sched_clock();
 
@@ -2492,9 +2543,10 @@ static const enum mtk_ddp_comp_id mt6985_mtk_ddp_secondary_dp[] = {
 
 static const enum mtk_ddp_comp_id mt6985_mtk_ddp_dual_secondary_dp[] = {
 	DDP_COMPONENT_OVL3_2L,
-	DDP_COMPONENT_OVLSYS_DLO_ASYNC5,
-	DDP_COMPONENT_DLI_ASYNC2,
-	DDP_COMPONENT_PQ0_OUT_CB4,
+	DDP_COMPONENT_OVLSYS_DLO_ASYNC4,
+	DDP_COMPONENT_DLI_ASYNC1,
+	DDP_COMPONENT_TDSHP1,
+	DDP_COMPONENT_PQ0_OUT_CB2,
 	DDP_COMPONENT_PANEL0_COMP_OUT_CB3,
 	DDP_COMPONENT_COMP0_OUT_CB5,
 	DDP_COMPONENT_MERGE0_OUT_CB3,
@@ -5646,6 +5698,86 @@ int mtk_drm_ioctl_kick_idle(struct drm_device *dev, void *data,
 	return ret;
 }
 
+int mtk_drm_get_mode_ext_info_ioctl(struct drm_device *dev, void *data,
+		struct drm_file *file_priv)
+{
+	struct drm_crtc *crtc;
+	struct mtk_drm_crtc *mtk_crtc;
+	struct mtk_drm_mode_ext_info *args = (struct mtk_drm_mode_ext_info *)data;
+	unsigned int *total_offset = NULL;
+	struct mtk_drm_private *priv = dev->dev_private;
+	unsigned int copy_num;
+	int i = 0;
+
+	DDPINFO("%s\n", __func__);
+
+	crtc = drm_crtc_find(dev, file_priv, args->crtc_id);
+	if (!crtc) {
+		DDPPR_ERR("%s unknown CRTC ID %d\n", __func__, args->crtc_id);
+		return -EINVAL;
+	}
+
+	mtk_crtc = to_mtk_crtc(crtc);
+	if (!mtk_crtc) {
+		DDPPR_ERR("%s mtk_crtc is null\n", __func__);
+		return  -EFAULT;
+	}
+
+	if (drm_crtc_index(crtc) != 0 || !mtk_crtc_is_frame_trigger_mode(crtc))
+		return 0;
+
+	total_offset = kzalloc(sizeof(unsigned int) * mtk_crtc->avail_modes_num,
+			GFP_KERNEL);
+	if (!total_offset) {
+		DDPPR_ERR("%s alloc mem fail\n", __func__);
+		return -EFAULT;
+	}
+
+	for (i = 0;  i < mtk_crtc->avail_modes_num; i++) {
+		unsigned int merge_trigger_offset = 150;
+		unsigned int prefetch_te_offset = 150;
+
+		if (!mtk_drm_helper_get_opt(priv->helper_opt,
+			MTK_DRM_OPT_CHECK_TRIGGER_MERGE))
+			merge_trigger_offset = 0;
+		else if (mtk_crtc->panel_params[i] && mtk_crtc->panel_params[i]->merge_trig_offset)
+			merge_trigger_offset = mtk_crtc->panel_params[i]->merge_trig_offset;
+
+		if (!mtk_drm_helper_get_opt(priv->helper_opt,
+			MTK_DRM_OPT_PREFETCH_TE))
+			prefetch_te_offset = 0;
+		else if (mtk_crtc->panel_params[i] && mtk_crtc->panel_params[i]->prefetch_offset)
+			prefetch_te_offset = mtk_crtc->panel_params[i]->prefetch_offset;
+
+		total_offset[i] = merge_trigger_offset + prefetch_te_offset;
+	}
+
+	if (args->mode_num > mtk_crtc->avail_modes_num) {
+		copy_num = mtk_crtc->avail_modes_num;
+		DDPPR_ERR("%s mode_num:%d > avail_mode_num:%d\n", __func__,
+			args->mode_num, mtk_crtc->avail_modes_num);
+	} else if (args->mode_num < mtk_crtc->avail_modes_num) {
+		copy_num = args->mode_num;
+		DDPPR_ERR("%s mode_num:%d < avail_mode_num:%d\n", __func__,
+			args->mode_num, mtk_crtc->avail_modes_num);
+	} else
+		copy_num = mtk_crtc->avail_modes_num;
+
+	if (copy_to_user(args->total_offset, total_offset,
+		sizeof(unsigned int) * copy_num)) {
+		DDPPR_ERR("%s copy failed:(0x%p,0x%p), size:%ld\n",
+			__func__, args->total_offset, total_offset,
+			sizeof(unsigned int) * copy_num);
+
+		kfree(total_offset);
+		return -EFAULT;
+	}
+
+	kfree(total_offset);
+
+	return 0;
+}
+
 int mtk_drm_ioctl_get_all_connector_panel_info(struct drm_device *dev, void *data,
 		struct drm_file *file_priv)
 {
@@ -5775,10 +5907,6 @@ void mtk_drm_wait_mml_submit_done(struct mtk_mml_cb_para *cb_para)
 {
 	int ret = 0;
 
-	DDPINFO("%s+ 0x%x 0x%x, 0x%x\n", __func__,
-		cb_para,
-		&(cb_para->mml_job_submit_wq),
-		&(cb_para->mml_job_submit_done));
 	ret = wait_event_interruptible(
 		cb_para->mml_job_submit_wq,
 		atomic_read(&cb_para->mml_job_submit_done));
@@ -6086,6 +6214,17 @@ static int mtk_drm_kms_init(struct drm_device *drm)
 #endif
 	disp_dbg_init(drm);
 	PanelMaster_Init(drm);
+
+	#ifdef OPLUS_FEATURE_DISPLAY_ADFR
+	if (oplus_adfr_is_support()) {
+		oplus_adfr_init(drm, private);
+	}
+	#endif
+
+#ifdef OPLUS_FEATURE_DISPLAY_ONSCREENFINGERPRINT
+	oplus_ofp_init(private);
+#endif /* OPLUS_FEATURE_DISPLAY_ONSCREENFINGERPRINT */
+
 	if (mtk_drm_helper_get_opt(private->helper_opt,
 			MTK_DRM_OPT_MMDVFS_SUPPORT))
 		mtk_drm_mmdvfs_init(drm->dev);
@@ -6110,7 +6249,7 @@ static int mtk_drm_kms_init(struct drm_device *drm)
 	 */
 	mtk_smi_init_power_off();
 	if (is_bdg_supported())
-		bdg_first_init();
+		bdg_first_init(drm);
 	return 0;
 
 err_unset_dma_parms:
@@ -6351,6 +6490,8 @@ static const struct drm_ioctl_desc mtk_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(MTK_SET_GAMMA_MUL_DISABLE, mtk_drm_ioctl_gamma_mul_disable,
 				  DRM_UNLOCKED),
 	DRM_IOCTL_DEF_DRV(MTK_KICK_IDLE, mtk_drm_ioctl_kick_idle,
+				  DRM_UNLOCKED),
+	DRM_IOCTL_DEF_DRV(MTK_GET_MODE_EXT_INFO, mtk_drm_get_mode_ext_info_ioctl,
 				  DRM_UNLOCKED),
 };
 
@@ -6687,6 +6828,8 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
 	 .data = (void *)MTK_DISP_C3D},
 	{.compatible = "mediatek,mt6879-disp-c3d",
 	 .data = (void *)MTK_DISP_C3D},
+	{.compatible = "mediatek,mt6835-disp-c3d",
+	 .data = (void *)MTK_DISP_C3D},
 	{.compatible = "mediatek,mt6983-disp-tdshp",
 	 .data = (void *)MTK_DISP_TDSHP},
 	{.compatible = "mediatek,mt6985-disp-tdshp",
@@ -6995,6 +7138,8 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
 	 .data = (void *)MTK_DISP_DSC},
 	{.compatible = "mediatek,mt6853-disp-dsc",
 	 .data = (void *)MTK_DISP_DSC},
+	{.compatible = "mediatek,mt6835-disp-dsc",
+	 .data = (void *)MTK_DISP_DSC},
 	{.compatible = "mediatek,mt6885-disp-merge",
 	 .data = (void *)MTK_DISP_MERGE},
 	{.compatible = "mediatek,mt6983-disp-merge",
@@ -7229,6 +7374,9 @@ static int mtk_drm_probe(struct platform_device *pdev)
 	struct device_node *disp_plat_dbg_node = pdev->dev.of_node;
 	const __be32 *ranges = NULL;
 	bool mml_found = false;
+	#ifdef OPLUS_FEATURE_DISPLAY
+	int prj_id = 0;
+	#endif
 
 	disp_dbg_probe();
 	PanelMaster_probe();
@@ -7263,6 +7411,7 @@ static int mtk_drm_probe(struct platform_device *pdev)
 	if (private->data->mmsys_id == MMSYS_MT6835) {
 		if (mtk_drm_get_segment_id(pdev, private))
 			DDPPR_ERR("%s, segment get fail\n", __func__);
+		path_ver_adapt_mt6835();
 	}
 
 	ranges = of_get_property(dev->of_node, "dma-ranges", &len);
@@ -7411,11 +7560,16 @@ SKIP_OVLSYS_CONFIG:
 	if (private->side_ovlsys_dev)
 		pm_runtime_enable(private->side_ovlsys_dev);
 
+	prj_id = get_project();
 	for (i = 0 ; i < MAX_CRTC ; ++i) {
 		unsigned int value;
 
 		ret = of_property_read_u32_index(dev->of_node, "pre-define-bw", i, &value);
+		#ifdef OPLUS_FEATURE_DISPLAY
+		if (ret < 0 || ((i == 3) && (prj_id == 22023 || prj_id == 22223) && (get_boot_mode() == KERNEL_POWER_OFF_CHARGING_BOOT)))
+		#else
 		if (ret < 0)
+		#endif
 			value = 0;
 
 		private->pre_defined_bw[i] = value;
@@ -7601,6 +7755,14 @@ SKIP_OVLSYS_CONFIG:
 
 	disp_dts_gpio_init(dev, private);
 
+#ifdef OPLUS_FEATURE_DISPLAY
+	pr_err("get_boot_mode() is %d\n", get_boot_mode());
+	if ((get_boot_mode() == SILENCE_BOOT)
+		||(get_boot_mode() == OPPO_SAU_BOOT)) {
+		pr_err("%s OPPO_SILENCE_BOOT set silence_mode to 1\n", __func__);
+		silence_mode = 1;
+	}
+#endif
 	memcpy(&mydev, pdev, sizeof(mydev));
 
 	return 0;
@@ -7623,14 +7785,53 @@ err_node:
 	return ret;
 }
 
+#ifdef OPLUS_FEATURE_DISPLAY
+extern int mtkfb_set_backlight_level(unsigned int level);
+#endif
+
 static void mtk_drm_shutdown(struct platform_device *pdev)
 {
 	struct mtk_drm_private *private = platform_get_drvdata(pdev);
 	struct drm_device *drm = private->drm;
+	#ifdef OPLUS_FEATURE_DISPLAY
+	struct drm_crtc *crtc;
+	struct mtk_drm_crtc *mtk_crtc;
+	struct mtk_ddp_comp *output_comp;
+	#endif
 
 	if (drm) {
 		DDPMSG("%s\n", __func__);
+		#ifdef OPLUS_FEATURE_DISPLAY
+		if (mtkfb_set_backlight_level(0))
+			DDPPR_ERR("%s, set panel backlight 0 failed!\n", __func__);
+		#endif
 		drm_atomic_helper_shutdown(drm);
+		#ifdef OPLUS_FEATURE_DISPLAY
+		/* only for crtc0 */
+		crtc = list_first_entry(&(drm)->mode_config.crtc_list,
+					typeof(*crtc), head);
+		if (IS_ERR_OR_NULL(crtc)) {
+			DDPPR_ERR("%s failed to find crtc\n", __func__);
+			return ;
+		}
+		DDPMSG("%s crtc0 exit\n", __func__);
+
+		mtk_crtc = to_mtk_crtc(crtc);
+		if (true == mtk_crtc->enabled) {
+			DDPMSG("%s, set main panel backlight 0\n", __func__);
+			mtkfb_set_backlight_level(0);
+
+			output_comp = mtk_ddp_comp_request_output(mtk_crtc);
+			if (unlikely(!output_comp)) {
+				DDPPR_ERR("%s: invalid output comp\n", __func__);
+				return ;
+			}
+
+			DDPMSG("%s CONNECTOR_PANEL_DISABLE\n", __func__);
+				mtk_ddp_comp_io_cmd(output_comp, NULL,
+					CONNECTOR_PANEL_SHUTDOWN, NULL);
+		}
+		#endif
 	}
 }
 
@@ -7831,6 +8032,15 @@ static int __init mtk_drm_init(void)
 			goto err;
 		}
 	}
+
+	#ifdef OPLUS_FEATURE_DISPLAY
+	oplus_display_private_api_init();
+	oplus_display_panel_init();
+	#ifdef OPLUS_TRACKPOINT_REPORT
+	oplus_display_trackpoint_report_init();
+	#endif
+	#endif /* OPLUS_FEATURE_DISPLAY  */
+
 	DDPINFO("%s-\n", __func__);
 
 	return 0;

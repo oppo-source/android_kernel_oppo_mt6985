@@ -49,6 +49,9 @@
 #include <linux/soc/mediatek/mtk-cmdq-ext.h>
 #include <slbc/slbc_ops.h>
 
+#ifndef OPLUS_FEATURE_CAMERA_COMMON
+#define OPLUS_FEATURE_CAMERA_COMMON
+#endif /* OPLUS_FEATURE_CAMERA_COMMON */
 
 #ifdef CAMSYS_TF_DUMP_7S
 #include <dt-bindings/memory/mt6985-larb-port.h>
@@ -3592,6 +3595,8 @@ int mtk_cam_hdr_buf_update(struct vb2_buffer *vb,
 	int data_offset;
 	bool is_rgbw = mtk_cam_scen_is_rgbw_enabled(scen);
 	int num_of_plane = is_rgbw ? 2 : 1;
+	int exp_order = mtk_cam_scen_get_exp_order(scen);
+	int _exp = 0;
 
 	if (scenario != STAGGER_M2M)
 		desc_id = node->desc.id - MTK_RAW_SOURCE_BEGIN;
@@ -3604,22 +3609,23 @@ int mtk_cam_hdr_buf_update(struct vb2_buffer *vb,
 			mtk_cam_mstream_buf_update(req, pipe_id, scen,
 						desc_id, i, vb, f);
 		} else if (exp_num == 3) {
+			_exp = (exp_order == MTK_CAM_EXP_LE_SE) ? i : (exp_num - i - 1);
 			// TODO: RGBW 3 DOL
-			if (i == 0) { /* camsv1*/
+			if (_exp == 0) { /* camsv1*/
 				int in_node = MTKCAM_IPI_RAW_RAWI_2;
 
 				frame_param->img_ins[in_node - MTKCAM_IPI_RAW_RAWI_2].buf[0]
 					.iova = buf->daddr + data_offset;
 				frame_param->img_ins[in_node - MTKCAM_IPI_RAW_RAWI_2].buf[0]
 					.size = sizeimage;
-			} else if (i == 1) { /*camsv2*/
+			} else if (_exp == 1) { /*camsv2*/
 				int in_node = MTKCAM_IPI_RAW_RAWI_3;
 
 				frame_param->img_ins[in_node - MTKCAM_IPI_RAW_RAWI_2].buf[0]
 				.iova = buf->daddr + data_offset;
 				frame_param->img_ins[in_node - MTKCAM_IPI_RAW_RAWI_2].buf[0]
 					.size = sizeimage;
-			} else if (i == 2) { /*raw*/
+			} else if (_exp == 2) { /*raw*/
 				if (scenario == STAGGER_M2M) {
 					int in_node = MTKCAM_IPI_RAW_RAWI_5;
 
@@ -3643,7 +3649,8 @@ int mtk_cam_hdr_buf_update(struct vb2_buffer *vb,
 				}
 			}
 		} else if (exp_num == 2) {
-			if (i == 0) { /* camsv1*/
+			_exp = (exp_order == MTK_CAM_EXP_LE_SE) ? i : (exp_num - i - 1);
+			if (_exp == 0) { /* camsv1*/
 				int in_node = MTKCAM_IPI_RAW_RAWI_2;
 
 				frame_param->img_ins[in_node - MTKCAM_IPI_RAW_RAWI_2].buf[0]
@@ -3657,7 +3664,7 @@ int mtk_cam_hdr_buf_update(struct vb2_buffer *vb,
 					frame_param->img_ins[MTK_CAM_IMGO_W_IMG_IN_R2_IDX].buf[0]
 					.size = sizeimage;
 				}
-			} else if (i == 1) { /*raw*/
+			} else if (_exp == 1) { /*raw*/
 				if (scenario == STAGGER_M2M) {
 					int in_node = MTKCAM_IPI_RAW_RAWI_5;
 
@@ -3762,6 +3769,11 @@ EXIT:
 #if PURE_RAW_WITH_SV
 	if (mtk_cam_ctx_support_pure_raw_with_sv(ctx) &&
 	    frame_param->raw_param.imgo_path_sel == MTKCAM_IPI_IMGO_UNPROCESSED &&
+#ifdef OPLUS_FEATURE_CAMERA_COMMON
+	    !mtk_cam_scen_is_m2m(&scen) &&
+#endif /*OPLUS_FEATURE_CAMERA_COMMON*/
+	    !mtk_cam_scen_is_mstream(&scen) &&
+	    !mtk_cam_scen_is_mstream_m2m(&scen) &&
 	    !mtk_cam_scen_is_mstream_types(&scen) &&
 	    !mtk_cam_scen_is_subsample(&scen) &&
 	    !mtk_cam_scen_is_m2m(&scen) &&
@@ -6464,7 +6476,6 @@ static int isp_composer_handle_ack(struct mtk_cam_device *cam,
 			raw_dev->last_sof_time_ns = ktime_get_boottime_ns();
 			raw_dev->sof_count =  1;
 		}
-
 		return 0;
 	}
 	spin_lock(&ctx->composed_buffer_list.lock);
@@ -7287,14 +7298,15 @@ void mtk_cam_dev_req_enqueue(struct mtk_cam_device *cam,
 				scen = req_stream_data->feature.scen;
 				spin_lock_irqsave(&sensor_ctrl->drained_check_lock, flags);
 				drained_seq_no = atomic_read(&sensor_ctrl->last_drained_seq_no);
-				dev_dbg(cam->dev, "%s: feature s_data(%d) scen(%s)\n",
+				dev_dbg(cam->dev, "%s: feature s_data(%d) scen(%s) drained_seq_no(%d)\n",
 					__func__, req_stream_data->frame_seq_no,
-					scen->dbg_str);
+					scen->dbg_str, drained_seq_no);
 				/* TBC: Ryan, should we use scen_active? */
 				if (mtk_cam_scen_is_sensor_normal(scen) ||
 				    (mtk_cam_scen_is_mstream(scen) &&
 				     scen->scen.mstream.type == MTK_CAM_MSTREAM_1_EXPOSURE) ||
-				     mtk_cam_scen_is_ext_isp(scen)) {
+				     mtk_cam_scen_is_ext_isp(scen) ||
+				     mtk_cam_scen_is_lbmf(scen)) {
 					/* check if deadline timer drained ever triggered */
 					/* should exclude sensor set in below <= second request */
 					if (atomic_read(&sensor_ctrl->sensor_enq_seq_no) ==
@@ -7442,7 +7454,6 @@ void mtk_cam_dev_req_enqueue(struct mtk_cam_device *cam,
 			if (mtk_cam_ctx_has_raw(ctx) && initial_frame &&
 			    mtk_cam_scen_is_m2m(scen))
 				mtk_ctx_m2m_watchdog_start(ctx, 4);
-
 			dev_dbg(cam->dev, "%s:ctx:%d:req:%d(%s) enqueue ctx_used:0x%x,streaming_ctx:0x%x,job cnt:%d, running(%d)\n",
 				__func__, stream_id, req_stream_data->frame_seq_no,
 				req->req.debug_str, req->ctx_used, cam->streaming_ctx,
@@ -7875,6 +7886,8 @@ int mtk_cam_s_data_dev_config(struct mtk_cam_request_stream_data *s_data,
 		dev_info(dev, "%s: get sv_dev failed\n", __func__);
 		return -EINVAL;
 	}
+
+	#ifndef OPLUS_FEATURE_CAMERA_COMMON
 	if (req->ctx_link_update & 1 << ctx->stream_id) {
 		arr_tag = s_raw_pipe_data->tag_info;
 		used_tag_cnt = 0;
@@ -7885,6 +7898,21 @@ int mtk_cam_s_data_dev_config(struct mtk_cam_request_stream_data *s_data,
 		used_tag_cnt = 0;
 		enabled_sv_tags = 0;
 	}
+	*used_tag_cnt = 0;
+	*enabled_sv_tags = 0;
+	mtk_cam_sv_reset_tag_info(arr_tag);
+	#else /*OPLUS_FEATURE_CAMERA_COMMON*/
+	if (req->ctx_link_update & 1 << ctx->stream_id) {
+		arr_tag = s_raw_pipe_data->tag_info;
+		used_tag_cnt = 0;
+		enabled_sv_tags = 0;
+		mtk_cam_sv_reset_tag_info(arr_tag);
+	} else {
+		arr_tag = ctx->sv_dev->tag_info;
+		used_tag_cnt = 0;
+		enabled_sv_tags = 0;
+	}
+	#endif /*OPLUS_FEATURE_CAMERA_COMMON*/
 
 	if (config_pipe && mtk_cam_scen_is_sensor_stagger(scen)) {
 		int hw_scen, exp_no, req_amount, idle_tags;
@@ -7925,9 +7953,15 @@ int mtk_cam_s_data_dev_config(struct mtk_cam_request_stream_data *s_data,
 			return -EINVAL;
 		}
 
+		#ifndef OPLUS_FEATURE_CAMERA_COMMON
 		idle_tags = mtk_cam_get_sv_idle_tags(ctx,
 			enabled_sv_tags,
 			hw_scen, exp_no, req_amount, true, is_rgbw);
+		#else /*OPLUS_FEATURE_CAMERA_COMMON*/
+		idle_tags = mtk_cam_get_sv_idle_tags(ctx,
+			enabled_sv_tags,
+			hw_scen, exp_no, req_amount, true, is_rgbw);
+		#endif /*OPLUS_FEATURE_CAMERA_COMMON*/
 		if (idle_tags == 0) {
 #if PURE_RAW_WITH_SV_VHDR
 			ctx->pure_raw_sv_tag_idx = -1;
@@ -7951,9 +7985,16 @@ int mtk_cam_s_data_dev_config(struct mtk_cam_request_stream_data *s_data,
 		req_amount = 1;
 		is_rgbw = mtk_cam_scen_is_rgbw_enabled(scen);
 
+
+		#ifndef OPLUS_FEATURE_CAMERA_COMMON
 		idle_tags = mtk_cam_get_sv_idle_tags(ctx,
 			enabled_sv_tags,
 			hw_scen, exp_no, req_amount, true, is_rgbw);
+		#else /*OPLUS_FEATURE_CAMERA_COMMON*/
+		idle_tags = mtk_cam_get_sv_idle_tags(ctx,
+			enabled_sv_tags,
+			hw_scen, exp_no, req_amount, true, is_rgbw);
+		#endif /*OPLUS_FEATURE_CAMERA_COMMON*/
 		if (idle_tags == 0) {
 			dev_info(cam->dev, "no available sv tags(scen:%d/req_amount:%d)",
 				hw_scen, req_amount);
@@ -7976,9 +8017,16 @@ int mtk_cam_s_data_dev_config(struct mtk_cam_request_stream_data *s_data,
 		hw_scen = (1 << HWPATH_ID(MTKCAM_IPI_HW_PATH_ON_THE_FLY));
 		exp_no = 1;
 		req_amount = 1;
+
+		#ifndef OPLUS_FEATURE_CAMERA_COMMON
 		idle_tags = mtk_cam_get_sv_idle_tags(ctx,
 			enabled_sv_tags,
 			hw_scen, exp_no, req_amount, true, false);
+		#else /*OPLUS_FEATURE_CAMERA_COMMON*/
+		idle_tags = mtk_cam_get_sv_idle_tags(ctx,
+			enabled_sv_tags,
+			hw_scen, exp_no, req_amount, true, false);
+		#endif /*OPLUS_FEATURE_CAMERA_COMMON*/
 		if (idle_tags == 0) {
 			dev_info(cam->dev, "no available sv tags(scen:%d/req_amount:%d)",
 				hw_scen, req_amount);
@@ -8045,6 +8093,16 @@ int mtk_cam_s_data_dev_config(struct mtk_cam_request_stream_data *s_data,
 		ctx->sv_dev->used_tag_cnt = used_tag_cnt;
 		ctx->sv_dev->enabled_tags = enabled_sv_tags;
 	}
+
+	#ifdef OPLUS_FEATURE_CAMERA_COMMON
+	if (req->ctx_link_update & 1 << ctx->stream_id) {
+		s_raw_pipe_data->used_tag_cnt = used_tag_cnt;
+		s_raw_pipe_data->enabled_sv_tags = enabled_sv_tags;
+	} else {
+		ctx->sv_dev->used_tag_cnt = used_tag_cnt;
+		ctx->sv_dev->enabled_tags = enabled_sv_tags;
+	}
+	#endif /*OPLUS_FEATURE_CAMERA_COMMON*/
 
 	/* camsv's config param update */
 	for (i = SVTAG_START; i < SVTAG_END; i++) {
@@ -8521,6 +8579,9 @@ int mtk_cam_dev_config(struct mtk_cam_ctx *ctx, bool streaming, bool config_pipe
 	} else if (config_pipe && !mtk_cam_scen_is_mstream(scen_active) &&
 		!mtk_cam_scen_is_m2m(scen_active) &&
 		!mtk_cam_scen_is_subsample(scen_active) &&
+#ifdef OPLUS_FEATURE_CAMERA_COMMON
+		!mtk_cam_scen_is_m2m(scen_active) &&
+#endif /*OPLUS_FEATURE_CAMERA_COMMON*/
 		!mtk_cam_is_hsf(ctx)) {
 #if PURE_RAW_WITH_SV
 		unsigned int hw_scen, exp_no, req_amount;
@@ -8960,7 +9021,11 @@ struct mtk_cam_ctx *mtk_cam_start_ctx(struct mtk_cam_device *cam,
 			continue;
 
 		if (*target_sd) {
+#ifndef OPLUS_FEATURE_CAMERA_COMMON
 			dev_info(cam->dev, "duplicated subdevs!!!\n");
+#else /*OPLUS_FEATURE_CAMERA_COMMON*/
+			dev_info(cam->dev, "duplicated subdevs!!! (%s)\n", entity->name);
+#endif /*OPLUS_FEATURE_CAMERA_COMMON*/
 			goto fail_stop_pipeline;
 		}
 
@@ -8976,6 +9041,12 @@ struct mtk_cam_ctx *mtk_cam_start_ctx(struct mtk_cam_device *cam,
 fail_stop_pipeline:
 	mutex_unlock(&cam->v4l2_dev.mdev->graph_mutex);
 	media_pipeline_stop(entity);
+#ifdef OPLUS_FEATURE_CAMERA_COMMON
+	ctx->sensor = NULL;
+	ctx->seninf = NULL;
+	for (i = 0; i < MAX_PIPES_PER_STREAM; i++)
+		ctx->pipe_subdevs[i] = NULL;
+#endif /*OPLUS_FEATURE_CAMERA_COMMON*/
 fail_uninit_frame_done_wq:
 	destroy_workqueue(ctx->frame_done_wq);
 fail_uninit_composer_wq:
@@ -9047,7 +9118,7 @@ void mtk_cam_stop_ctx(struct mtk_cam_ctx *ctx, struct media_entity *entity)
 
 	if (!cam->streaming_ctx) {
 		struct v4l2_subdev *sd;
-
+#ifndef OPLUS_FEATURE_CAMERA_COMMON
 		v4l2_device_for_each_subdev(sd, &cam->v4l2_dev) {
 			if (sd->entity.function == MEDIA_ENT_F_VID_IF_BRIDGE) {
 				int ret;
@@ -9063,6 +9134,32 @@ void mtk_cam_stop_ctx(struct mtk_cam_ctx *ctx, struct media_entity *entity)
 						MEDIA_ENT_F_CAM_SENSOR) {
 				sd->entity.stream_count = 0;
 				sd->entity.pipe = NULL;
+#else /*OPLUS_FEATURE_CAMERA_COMMON*/
+		struct mtk_cam_scen *scen_active = NULL;
+
+		if (mtk_cam_ctx_has_raw(ctx))
+			scen_active = &ctx->pipe->scen_active;
+		if (mtk_cam_scen_is_ext_isp(scen_active)) {
+			dev_info(cam->dev, "not to stream off seninf %s for preisp at stop ctx\n",
+					 ctx->seninf->name);
+		} else {
+			v4l2_device_for_each_subdev(sd, &cam->v4l2_dev) {
+				if (sd->entity.function == MEDIA_ENT_F_VID_IF_BRIDGE) {
+					int ret;
+
+					ret = v4l2_subdev_call(sd, video, s_stream, 0);
+					if (ret)
+						dev_info(cam->dev,
+							 "failed to streamoff %s:%d\n",
+							 sd->name, ret);
+					sd->entity.stream_count = 0;
+					sd->entity.pipe = NULL;
+				} else if (sd->entity.function ==
+							MEDIA_ENT_F_CAM_SENSOR) {
+					sd->entity.stream_count = 0;
+					sd->entity.pipe = NULL;
+				}
+#endif /*OPLUS_FEATURE_CAMERA_COMMON*/
 			}
 		}
 	}
@@ -10551,9 +10648,12 @@ void mtk_ctx_watchdog_stop(struct mtk_cam_ctx *ctx, int pipe_id, int ctx_streamo
 		__func__, ctx->stream_id, pipe_id);
 
 	/* Prevent from ctx stopping in the middle of last watchdog worker */
-	/* should be modified to flush or atomic later (wrong completion) */
+#ifndef OPLUS_FEATURE_CAMERA_COMMON
 	if (ctx_streamoff && wait_for_completion_timeout(&watchdog_data->watchdog_complete,
-					msecs_to_jiffies(2)) == 0)
+					msecs_to_jiffies(10)) == 0)
+#else /*OPLUS_FEATURE_CAMERA_COMMON*/
+	if (ctx_streamoff == 0)
+#endif /*OPLUS_FEATURE_CAMERA_COMMON*/
 		dev_info(ctx->cam->dev,
 			"%s:ctx/pipe_id(%d/%d): complete timeout\n",
 			__func__, ctx->stream_id, pipe_id);

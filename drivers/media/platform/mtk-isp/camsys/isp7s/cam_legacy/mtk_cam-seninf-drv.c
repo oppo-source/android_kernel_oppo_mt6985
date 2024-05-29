@@ -36,6 +36,12 @@
 #include "mtk_cam-seninf-route.h"
 #include "imgsensor-user.h"
 #include "mtk_cam-seninf-ca.h"
+#if defined(OPLUS_FEATURE_CAMERA_COMMON) && defined(CONFIG_OPLUS_CAM_EVENT_REPORT_MODULE)
+#include "oplus_cam_olc_exception.h"
+#endif
+#ifndef OPLUS_FEATURE_CAMERA_COMMON
+#define OPLUS_FEATURE_CAMERA_COMMON
+#endif /* OPLUS_FEATURE_CAMERA_COMMON */
 
 #define ESD_RESET_SUPPORT 1
 #define V4L2_CID_MTK_SENINF_BASE	(V4L2_CID_USER_BASE | 0xf000)
@@ -1734,6 +1740,7 @@ static int seninf_s_stream(struct v4l2_subdev *sd, int enable)
 		dev_info(ctx->dev,
 			"[%s] is_ctx_streaming(%d)\n",
 			__func__, ctx->streaming);
+
 		if (!enable) {
 			// ensure forget cammux setting
 			mtk_cam_seninf_forget_camtg_setting(ctx);
@@ -2171,8 +2178,28 @@ static int mtk_cam_seninf_set_ctrl(struct v4l2_ctrl *ctrl)
 	return ret;
 }
 
+static int mtk_cam_seninf_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct seninf_ctx *ctx = ctrl_hdl_to_ctx(ctrl->handler);
+	int ret;
+
+	switch (ctrl->id) {
+	case V4L2_CID_GET_CSI2_IRQ_STATUS:
+		ret = mtk_cam_seninf_get_csi_irq_status(&ctx->subdev, ctrl);
+		break;
+	default:
+		ret = 0;
+		dev_info(ctx->dev, "%s Unhandled id:0x%x\n",
+			 __func__, ctrl->id);
+		break;
+	}
+
+	return ret;
+}
+
 static const struct v4l2_ctrl_ops seninf_ctrl_ops = {
 	.s_ctrl = mtk_cam_seninf_set_ctrl,
+	.g_volatile_ctrl = mtk_cam_seninf_g_volatile_ctrl,
 };
 
 static int seninf_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
@@ -2278,6 +2305,16 @@ static const struct v4l2_ctrl_config cfg_s_real_sensor_for_aov_param = {
 	.step = 1,
 };
 
+static const struct v4l2_ctrl_config cfg_g_csi2_irq_status = {
+	.ops = &seninf_ctrl_ops,
+	.id = V4L2_CID_GET_CSI2_IRQ_STATUS,
+	.name = "get_csi2_irq_status",
+	.type = V4L2_CTRL_TYPE_INTEGER,
+	.flags = V4L2_CTRL_FLAG_READ_ONLY|V4L2_CTRL_FLAG_VOLATILE,
+	.max = 0x7fffffff,
+	.step = 1,
+};
+
 static int seninf_initialize_controls(struct seninf_ctx *ctx)
 {
 	struct v4l2_ctrl_handler *handler;
@@ -2301,6 +2338,7 @@ static int seninf_initialize_controls(struct seninf_ctx *ctx)
 
 	v4l2_ctrl_new_custom(handler, &cfg_s_test_model_for_aov_param, NULL);
 	v4l2_ctrl_new_custom(handler, &cfg_s_real_sensor_for_aov_param, NULL);
+	v4l2_ctrl_new_custom(handler, &cfg_g_csi2_irq_status, NULL);
 
 	if (handler->error) {
 		ret = handler->error;
@@ -2986,6 +3024,9 @@ int mtk_cam_seninf_check_timeout(struct v4l2_subdev *sd, u64 time_after_sof)
 	struct v4l2_subdev *sensor_sd = ctx->sensor_sd;
 	struct v4l2_ctrl *ctrl;
 
+	#if defined(OPLUS_FEATURE_CAMERA_COMMON) && defined(CONFIG_OPLUS_CAM_EVENT_REPORT_MODULE)
+	struct olc_params olc_data;
+	#endif
 	ctrl = v4l2_ctrl_find(sensor_sd->ctrl_handler, V4L2_CID_MTK_SOF_TIMEOUT_VALUE);
 	if (!ctrl) {
 		dev_info(ctx->dev, "no timeout value in subdev %s\n", sd->name);
@@ -3008,6 +3049,17 @@ int mtk_cam_seninf_check_timeout(struct v4l2_subdev *sd, u64 time_after_sof)
 		ret,
 		SOF_TIMEOUT_RATIO,
 		val);
+
+	#if defined(OPLUS_FEATURE_CAMERA_COMMON) && defined(CONFIG_OPLUS_CAM_EVENT_REPORT_MODULE)
+	if (ret == -1) {
+		/*report the exception data to imgsensor module.*/
+		olc_data.frame_time = frame_time;
+		olc_data.time_after_sof = time_after_sof;
+		strncpy(olc_data.name, sd->name, strlen(sd->name));
+		sensor_sd->ops->core->command(sensor_sd, V4L2_CMD_OLC_EVENT, &olc_data);
+	}
+	#endif /* OPLUS_FEATURE_CAMERA_COMMON */
+
 	return ret;
 }
 
@@ -3070,8 +3122,16 @@ int mtk_cam_seninf_dump(struct v4l2_subdev *sd, u32 seq_id, bool force_check)
 #if ESD_RESET_SUPPORT
 			if (ret != 0) {
 				reset_by_user = is_reset_by_user(sd_to_ctx(sd));
+				
+			#ifdef OPLUS_FEATURE_CAMERA_COMMON
+				if (!reset_by_user) {
+					reset_sensor(sd_to_ctx(sd));
+					ctx->esd_status_flag = 1;
+				}
+			#else
 				if (!reset_by_user)
 					reset_sensor(sd_to_ctx(sd));
+			#endif
 			}
 #endif
 		} else
@@ -3079,12 +3139,25 @@ int mtk_cam_seninf_dump(struct v4l2_subdev *sd, u32 seq_id, bool force_check)
 	} else
 		dev_info(ctx->dev, "%s should not dump during stream off\n", __func__);
 
+
 	pm_runtime_put_sync(ctx->dev);
 
 	dev_info(ctx->dev, "%s ret(%d), req(%u), force(%d) reset_by_user(%d)\n",
 		 __func__, ret, seq_id, force_check, reset_by_user);
 
 	return (ret && reset_by_user);
+}
+
+int mtk_cam_seninf_get_csi_irq_status(struct v4l2_subdev *sd, struct v4l2_ctrl *ctrl)
+{
+	struct seninf_ctx *ctx = sd_to_ctx(sd);
+
+	ctrl->val  = (g_seninf_ops->_get_csi_irq_status(sd_to_ctx(sd)) & 0x7fff)
+					| (ctx->esd_status_flag << 15);
+	ctx->esd_status_flag = 0;
+	dev_info(ctx->dev,"SENINF%d_CSI2_IRQ_STATUS(0x%x)\n", ctx->seninfIdx, ctrl->val);
+
+	return 0;
 }
 
 void mtk_cam_seninf_set_secure(struct v4l2_subdev *sd, int enable, unsigned int SecInfo_addr)

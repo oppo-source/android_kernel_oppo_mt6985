@@ -34,6 +34,10 @@ struct cmdq_sec_helper_fp *cmdq_sec_helper;
 
 #endif
 
+#ifdef OPLUS_FEATURE_DISPLAY
+#include <soc/oplus/system/oplus_mm_kevent_fb.h>
+#endif
+
 #ifndef cmdq_util_msg
 #define cmdq_util_msg(f, args...) cmdq_msg(f, ##args)
 #endif
@@ -488,12 +492,13 @@ static void cmdq_dump_vcp_reg(struct cmdq_pkt *pkt)
 	}
 }
 
-static bool cmdq_pkt_is_exec(struct cmdq_pkt *pkt)
+bool cmdq_pkt_is_exec(struct cmdq_pkt *pkt)
 {
 	if (pkt && pkt->task_alloc && !pkt->rec_irq)
 		return true;
 	return false;
 }
+EXPORT_SYMBOL(cmdq_pkt_is_exec);
 
 void cmdq_mbox_pool_set_limit(struct cmdq_client *cl, u32 limit)
 {
@@ -2460,7 +2465,6 @@ static void cmdq_flush_async_cb(struct cmdq_cb_data data)
 #if IS_ENABLED(CONFIG_MTK_IRQ_MONITOR_DEBUG)
 	debug_end[debug_cnt++] = sched_clock();
 #endif
-	complete(&pkt->cmplt);
 #if IS_ENABLED(CONFIG_MTK_IRQ_MONITOR_DEBUG)
 #ifdef CMDQ_SECURE_SUPPORT
 	if (!pkt->sec_data)
@@ -2471,6 +2475,7 @@ static void cmdq_flush_async_cb(struct cmdq_cb_data data)
 			thread->user_cb_cost += (debug_end[1] - debug_end[0]);
 	}
 #endif
+	complete(&pkt->cmplt);
 }
 #endif
 
@@ -2574,6 +2579,11 @@ void cmdq_pkt_err_dump_cb(struct cmdq_cb_data data)
 
 	cmdq_util_user_err(client->chan, "hwid:%d Begin of Error %u",
 		hwid, err_num[hwid]);
+#ifdef OPLUS_FEATURE_DISPLAY
+		if (err_num[hwid] < 5) {
+			mm_fb_display_kevent("DisplayDriverID@@508$$", MM_FB_KEY_RATELIMIT_1H, "cmdq timeout hwid:%d Begin of Error %u", hwid, err_num[hwid]);
+		}
+#endif
 	if (!err_num[hwid])
 		cmdq_util_helper->error_enable((u8)hwid);
 

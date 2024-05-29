@@ -6,6 +6,10 @@
 #ifndef __MTK_CAMERA_V4l2_CONTROLS_H
 #define __MTK_CAMERA_V4l2_CONTROLS_H
 
+#ifndef OPLUS_FEATURE_CAMERA_COMMON
+#define OPLUS_FEATURE_CAMERA_COMMON
+#endif /* OPLUS_FEATURE_CAMERA_COMMON */
+
 #include <linux/videodev2.h>
 #include <linux/v4l2-controls.h>
 
@@ -336,6 +340,14 @@ enum mtk_cam_frame_order {
 	MTK_CAM_FRAME_W_BAYER,
 };
 
+enum mtk_cam_stagger_type {
+	MTK_CAM_STAGGER_NONE,
+	MTK_CAM_STAGGER_NORMAL,
+	MTK_CAM_STAGGER_DCG_SENSOR_MERGE,
+	MTK_CAM_STAGGER_DCG_AP_MERGE,
+	MTK_CAM_STAGGER_LBMF,
+};
+
 /**
  * struct mtk_cam_scen_normal - common properties
  *         in different scenario
@@ -356,6 +368,7 @@ struct mtk_cam_scen_normal {
 	__u8 w_chn_enabled:4;
 	__u8 frame_order:4;
 	__u8 mem_saving:4;
+	__u8 stagger_type:4;
 };
 
 enum mtk_cam_mstream_type {
@@ -666,6 +679,9 @@ struct mtk_cam_apu_info {
 #define V4L2_CID_MTK_AOV_SWITCH_MCLK_ULPOSC \
 	(V4L2_CID_USER_MTK_SENSOR_BASE + 38)
 
+#define V4L2_CID_MTK_SENSOR_RMSC_MODE \
+	(V4L2_CID_USER_MTK_SENSOR_BASE + 43)
+
 /**
  * enum scl for imgsensor gpio aux function.
  */
@@ -745,6 +761,10 @@ enum mtk_cam_sensor_pm_ops {
 #define V4L2_CMD_SENSOR_IN_RESET \
 	(V4L2_CMD_USER_MTK_SENSOR_BASE + 3)
 
+#if defined(OPLUS_FEATURE_CAMERA_COMMON) && defined(CONFIG_OPLUS_CAM_EVENT_REPORT_MODULE)
+#define V4L2_CMD_OLC_EVENT \
+	(V4L2_CMD_USER_MTK_SENSOR_BASE + 4)
+#endif
 
 /* S E N I N F */
 #define V4L2_CID_MTK_SENINF_S_STREAM \
@@ -767,5 +787,8 @@ enum mtk_cam_sensor_pm_ops {
 
 #define V4L2_CID_UPDATE_SOF_CNT \
 	(V4L2_CID_USER_MTK_SENINF_BASE + 7)
+
+#define V4L2_CID_GET_CSI2_IRQ_STATUS \
+	(V4L2_CID_USER_MTK_SENINF_BASE + 8)
 
 #endif /* __MTK_CAMERA_V4l2_CONTROLS_H */
